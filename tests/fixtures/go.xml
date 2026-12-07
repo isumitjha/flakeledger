@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="5" failures="1" errors="0" skipped="1">
+	<testsuite name="example.com/calc" tests="4" failures="1" errors="0" id="0" hostname="runner" skipped="1" time="0.004" timestamp="2026-11-30T10:15:02Z">
+		<properties>
+			<property name="go.version" value="go1.25.4 linux/amd64"></property>
+		</properties>
+		<testcase name="TestAdd" classname="example.com/calc" time="0.000"></testcase>
+		<testcase name="TestAdd/negative_numbers" classname="example.com/calc" time="0.000"></testcase>
+		<testcase name="TestDivide" classname="example.com/calc" time="0.001">
+			<failure message="Failed"><![CDATA[    calc_test.go:21: got 0, want 2]]></failure>
+		</testcase>
+		<testcase name="TestSlow" classname="example.com/calc" time="0.000">
+			<skipped message="Skipped"><![CDATA[    calc_test.go:30: slow test]]></skipped>
+		</testcase>
+	</testsuite>
+	<testsuite name="example.com/calc/server" tests="1" failures="0" errors="0" id="1" hostname="runner" time="0.010" timestamp="2026-11-30T10:15:02Z">
+		<testcase name="TestServe" classname="example.com/calc/server" time="0.010"></testcase>
+	</testsuite>
+</testsuites>

@@ -1,0 +1,36 @@
+name: Action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The pytest fixture has 2 failures that never pass, so both are new in every run.
+      - id: flakeledger
+        uses: ./
+        continue-on-error: true
+        with:
+          files: tests/fixtures/pytest.xml
+          name: self-test-${{ matrix.os }}
+      - env:
+          OUTCOME: ${{ steps.flakeledger.outcome }}
+          NEW_FAILURES: ${{ steps.flakeledger.outputs.new-failures }}
+        run: test "$OUTCOME" = failure && test "$NEW_FAILURES" = 2

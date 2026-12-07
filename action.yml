@@ -1,0 +1,153 @@
+name: flakeledger
+description: Keep a flaky-test history in the Actions cache and tell new test failures from known flaky ones
+branding:
+  icon: activity
+  color: orange
+
+inputs:
+  files:
+    description: >-
+      JUnit XML reports of this run, one per line: paths, or glob patterns in which `**` matches
+      any number of folders.
+    required: true
+  name:
+    description: >-
+      Name of the history. Each job and matrix leg of a workflow needs its own.
+    required: false
+    default: ${{ github.workflow }}-${{ github.job }}
+  keep:
+    description: How many of the latest runs the history keeps.
+    required: false
+    default: "50"
+  threshold:
+    description: A test whose flip rate is above this number from 0 to 1 is flaky.
+    required: false
+    default: "0.2"
+  commit:
+    description: Commit that the tests ran on.
+    required: false
+    default: ${{ github.sha }}
+
+outputs:
+  new-failures:
+    description: Number of failures in this run that are not known to be flaky
+    value: ${{ steps.run.outputs.new-failures }}
+  known-flaky:
+    description: Number of failures in this run that are known to be flaky
+    value: ${{ steps.run.outputs.known-flaky }}
+  flaky:
+    description: Number of flaky tests in the history
+    value: ${{ steps.run.outputs.flaky }}
+
+runs:
+  using: composite
+  steps:
+    - id: python
+      shell: bash
+      env:
+        FLAKELEDGER_HISTORY: ${{ runner.temp }}/flakeledger/history.json
+        FLAKELEDGER_NAME: ${{ inputs.name }}
+      run: |
+        if [[ $GITHUB_EVENT_NAME == pull_request_target ]]; then
+          echo "::error title=flakeledger::refusing to run on pull_request_target, where test reports made by a pull request's code could be saved into the history of the base branch; use pull_request"
+          exit 2
+        fi
+        # A history left by an earlier use of the action in this job would be taken for this one
+        # when the cache has none yet.
+        rm -f -- "$FLAKELEDGER_HISTORY"
+        # flakeledger needs Python 3.13 or later: from PATH, or from the runner's tool cache, which
+        # has it on GitHub-hosted runners. It only runs the script with it, and changes nothing in
+        # the job's environment.
+        candidates=()
+        for name in python3 python3.15 python3.14 python3.13; do
+          if found=$(command -v "$name"); then
+            candidates+=("$found")
+          fi
+        done
+        candidates+=("${RUNNER_TOOL_CACHE:-}"/Python/3.*/*/bin/python3)
+        for found in "${candidates[@]}"; do
+          if [[ $found == /* && -x $found ]] && "$found" -I -c 'import sys; sys.exit(sys.version_info < (3, 13))'; then
+            echo "path=$found" >> "$GITHUB_OUTPUT"
+            # Cache keys of this history start with a hash of its name: one name is then never the
+            # start of another, and any name makes a valid key.
+            "$found" -I -c 'import hashlib, os; print("key=flakeledger-" + hashlib.sha256(os.environb[b"FLAKELEDGER_NAME"]).hexdigest()[:16])' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done
+        echo "::error title=flakeledger::found no Python 3.13 or later on PATH or in the runner's tool cache"
+        exit 2
+    # Every run saves the history under a new key, and the newest entry with the prefix is restored.
+    # The cache action reports a failed download as a miss; the lookup tells that apart from a
+    # history that does not exist yet.
+    - id: lookup
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/flakeledger/history.json
+        key: ${{ steps.python.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.python.outputs.key }}-
+        lookup-only: true
+    - id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/flakeledger/history.json
+        key: ${{ steps.python.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.python.outputs.key }}-
+    - id: run
+      shell: bash
+      # Inputs reach the script only as environment variables, never as text in it.
+      env:
+        FLAKELEDGER_FOUND: ${{ steps.lookup.outputs.cache-matched-key }}
+        FLAKELEDGER_SAVED: ${{ steps.lookup.outputs.cache-hit }}
+        FLAKELEDGER_RESTORED: ${{ steps.restore.outputs.cache-matched-key }}
+        FLAKELEDGER_PYTHON: ${{ steps.python.outputs.path }}
+        FLAKELEDGER_HISTORY: ${{ runner.temp }}/flakeledger/history.json
+        FLAKELEDGER_FILES: ${{ inputs.files }}
+        FLAKELEDGER_KEEP: ${{ inputs.keep }}
+        FLAKELEDGER_THRESHOLD: ${{ inputs.threshold }}
+        FLAKELEDGER_COMMIT: ${{ inputs.commit }}
+        FLAKELEDGER_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: |
+        # This run's own key: another job of the run saved a history with the same name.
+        if [[ $FLAKELEDGER_SAVED == true ]]; then
+          echo "::error title=flakeledger::another job of this workflow run already saved a history with this name; give each job and matrix leg its own name"
+          exit 2
+        fi
+        if [[ -n $FLAKELEDGER_FOUND && -z $FLAKELEDGER_RESTORED ]]; then
+          echo "::error title=flakeledger::the cache has a history for this name, but restoring it failed; rerun the job rather than start a new history that later runs would continue from"
+          exit 2
+        fi
+        files=()
+        while read -r line; do
+          if [[ -n $line ]]; then
+            files+=("$line")
+          fi
+        done <<< "$FLAKELEDGER_FILES"
+        if (( ${#files[@]} == 0 )); then
+          echo "::error title=flakeledger::the files input names no JUnit report"
+          exit 2
+        fi
+        flakeledger=("$FLAKELEDGER_PYTHON" -I "$GITHUB_ACTION_PATH/src/flakeledger/cli.py")
+        # Report first: this run is judged by the history before it, and is recorded afterwards.
+        status=0
+        "${flakeledger[@]}" report --github --history "$FLAKELEDGER_HISTORY" \
+          --commit "$FLAKELEDGER_COMMIT" --threshold "$FLAKELEDGER_THRESHOLD" -- "${files[@]}" \
+          || status=$?
+        if (( status < 2 )); then
+          if "${flakeledger[@]}" record --github --history "$FLAKELEDGER_HISTORY" \
+            --run "$FLAKELEDGER_RUN" --commit "$FLAKELEDGER_COMMIT" --keep "$FLAKELEDGER_KEEP" \
+            -- "${files[@]}"; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+          else
+            status=2
+          fi
+        fi
+        echo "status=$status" >> "$GITHUB_OUTPUT"
+    - if: steps.run.outputs.recorded == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/flakeledger/history.json
+        key: ${{ steps.python.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+    - shell: bash
+      env:
+        FLAKELEDGER_STATUS: ${{ steps.run.outputs.status }}
+      run: exit "$FLAKELEDGER_STATUS"

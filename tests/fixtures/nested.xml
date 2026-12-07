@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Nested suites, as PHPUnit writes them for a data provider, and a reporter that leaves out classname. -->
+<testsuites>
+  <testsuite name="" tests="4" assertions="4" errors="0" failures="1" skipped="0" time="0.010">
+    <testsuite name="Unit" tests="4" assertions="4" errors="0" failures="1" skipped="0" time="0.010">
+      <testsuite name="Tests\CalculatorTest" file="tests/CalculatorTest.php" tests="3" assertions="3" errors="0" failures="1" skipped="0" time="0.008">
+        <testcase name="testSubtract" file="tests/CalculatorTest.php" line="12" class="Tests\CalculatorTest" classname="Tests.CalculatorTest" assertions="1" time="0.002"/>
+        <testsuite name="Tests\CalculatorTest::testAdd" tests="2" assertions="2" errors="0" failures="1" skipped="0" time="0.006">
+          <testcase name="testAdd with data set #0" file="tests/CalculatorTest.php" line="20" class="Tests\CalculatorTest" classname="Tests.CalculatorTest" assertions="1" time="0.003"/>
+          <testcase name="testAdd with data set #1" file="tests/CalculatorTest.php" line="20" class="Tests\CalculatorTest" classname="Tests.CalculatorTest" assertions="1" time="0.003">
+            <failure type="PHPUnit\Framework\ExpectationFailedException">Failed asserting that 3 is identical to 4.</failure>
+          </testcase>
+        </testsuite>
+      </testsuite>
+      <testsuite name="smoke">
+        <testcase name="starts"/>
+      </testsuite>
+    </testsuite>
+  </testsuite>
+</testsuites>

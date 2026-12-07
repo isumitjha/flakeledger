@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="4" failures="1" errors="0" time="1.234">
+  <testsuite name="Calculator" errors="0" failures="1" skipped="1" timestamp="2026-11-30T10:15:02" time="0.812" tests="3">
+    <testcase classname="Calculator adds two numbers" name="Calculator adds two numbers" time="0.003">
+    </testcase>
+    <testcase classname="Calculator divides by zero" name="Calculator divides by zero" time="0.004">
+      <failure>Error: expect(received).toThrow()
+
+Received function did not throw
+    at Object.toThrow (src/calculator.test.js:12:31)</failure>
+    </testcase>
+    <testcase classname="Calculator rounds to cents" name="Calculator rounds to cents" time="0">
+      <skipped/>
+    </testcase>
+  </testsuite>
+  <testsuite name="api client" errors="0" failures="0" skipped="0" timestamp="2026-11-30T10:15:03" time="0.215" tests="1">
+    <testcase classname="api client retries on 503" name="api client retries on 503" time="0.201">
+    </testcase>
+  </testsuite>
+</testsuites>

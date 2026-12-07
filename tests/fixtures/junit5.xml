@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report-3.0.2.xsd" version="3.0.2" name="com.example.CalculatorTest" time="0.512" tests="6" errors="1" skipped="1" failures="1">
+  <properties>
+    <property name="java.version" value="21.0.5"/>
+    <property name="file.encoding" value="UTF-8"/>
+  </properties>
+  <testcase name="addsNumbers()" classname="com.example.CalculatorTest" time="0.004"/>
+  <testcase name="dividesNumbers()" classname="com.example.CalculatorTest" time="0.003">
+    <failure message="expected: &lt;2&gt; but was: &lt;0&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: expected: <2> but was: <0>
+	at com.example.CalculatorTest.dividesNumbers(CalculatorTest.java:21)
+]]></failure>
+    <system-out><![CDATA[dividing 1 by 2
+]]></system-out>
+  </testcase>
+  <testcase name="readsConfig()" classname="com.example.CalculatorTest" time="0.001">
+    <error message="config.yml (No such file or directory)" type="java.io.FileNotFoundException"><![CDATA[java.io.FileNotFoundException: config.yml (No such file or directory)
+]]></error>
+  </testcase>
+  <testcase name="addsMany(int, int)[1]" classname="com.example.CalculatorTest" time="0.001"/>
+  <testcase name="usesGpu()" classname="com.example.CalculatorTest" time="0">
+    <skipped message="Disabled: no GPU"/>
+  </testcase>
+  <testcase name="timesOutSometimes()" classname="com.example.CalculatorTest" time="0.5">
+    <flakyFailure message="Timed out after 100 ms" type="java.util.concurrent.TimeoutException"><![CDATA[java.util.concurrent.TimeoutException: Timed out after 100 ms
+]]></flakyFailure>
+  </testcase>
+</testsuite>
