@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "isumitjha-flakeledger"
-version = "0.1.0"
+version = "0.2.0"
 description = "Flaky-test history from JUnit XML reports, kept in the GitHub Actions cache instead of a SaaS"
 readme = "README.md"
 requires-python = ">=3.13"
