@@ -5,7 +5,7 @@
 
 When a test fails in CI, the first question is whether the change broke it or the test fails now and then anyway. Flaky builds are common: in a study of 1,960 Java projects on GitHub Actions, builds that failed and then passed on a rerun of the same code [affected 51% of the projects](https://arxiv.org/abs/2602.02307). Answering the question needs the test's history, and CI shows one run at a time. Hosted services keep that history for you. [flaky-tests-detection](https://pypi.org/project/flaky-tests-detection/), an open-source tool that computes flip rates from JUnit reports, reads a folder of past reports that you have to keep yourself, and was last released in 2022.
 
-`flakeledger` keeps the history in the GitHub Actions cache. Each run adds its JUnit XML results to a small JSON file of the last 50 runs. From that file it finds the flaky tests, and for the current run it says which failures are known to be flaky and which are new. The step fails on new failures, not on known flaky ones. It needs no service, no token and no write permission.
+`flakeledger` keeps the history in the GitHub Actions cache. Each run adds its JUnit XML results to a small JSON file of the last 50 runs. From that file it finds the flaky tests, and for the current run it says which failures are known to be flaky and which are new. The step fails on new failures, not on known flaky ones. It needs no service, and unless it comments on pull requests, no token and no write permission.
 
 ## Usage
 
@@ -64,6 +64,7 @@ JUnit XML from other test runners works the same way:
 | `threshold` | `0.2` | A test whose flip rate is above this number from 0 to 1 is flaky |
 | `min-runs` | `20` | A test is judged by its flip rate only once it has at least this many passing or failing results in the history. It cannot be above `keep` |
 | `commit` | `github.sha` | Commit that the tests ran on |
+| `comment` | `false` | `true` to post the report on the pull request; see [Pull request comment](#pull-request-comment) |
 
 ### Outputs
 
@@ -92,6 +93,28 @@ To let the job pass when every failure is a known flaky one, give the test step 
           echo "::error::the tests failed, but their reports show no failing test"
           exit 1
 ```
+
+### Pull request comment
+
+With `comment: true`, a run on a pull request that has failures posts the report as a comment, so reviewers see which failures are known flakes without opening the job. Later runs of the pull request edit that comment, also when they have no failures, instead of adding new ones. Each history (`name`) has its own comment. Posting needs `pull-requests: write`:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  test:
+    steps:
+      # ...
+      - uses: isumitjha/flakeledger@<commit-sha> # v0.1.0
+        if: ${{ !cancelled() }}
+        with:
+          files: junit.xml
+          comment: true
+```
+
+Runs from forks get a token that cannot write, so they post nothing; the step logs a warning and its result does not change. The same happens if `gh`, which GitHub-hosted runners have, is missing.
 
 ## How it works
 
@@ -152,13 +175,13 @@ Every run saves the history as a new cache entry, with a key made of a hash of `
 
 ## Security
 
-- **Permissions.** The action needs only `contents: read`. It does not use `GITHUB_TOKEN` or call the GitHub API; the cache actions use the runner's own access to the cache.
+- **Permissions.** The action needs only `contents: read`, and `pull-requests: write` with `comment: true`. Only the comment uses `GITHUB_TOKEN` and the GitHub API, to list the pull request's comments and to post or edit its own; the cache actions use the runner's own access to the cache.
 - **What a pull request from a fork can write.** Only its own copy of the history: a `pull_request` run saves under the pull request's merge ref, which only that pull request's later runs restore. Under GitHub's current rules a run from a fork may also get read-only access to the cache, and then nothing is saved; the cache action logs a warning and the step goes on. A fork cannot write the default branch's history, so it cannot make a real failure on the default branch look flaky, or hide one in another pull request. It can make its own failures look flaky in its own later runs, since the reports come from its own tests: flakeledger tells reviewers which failures are known flakes, and is not a gate against a pull request that sets out to fool it.
 - **What a fork can read.** The history it starts from: test names, results, run IDs and commit SHAs of the default branch. Anything that runs in a workflow of the repository can read the cache.
 - **Events that run in the default branch's scope.** On `pull_request_target` the action refuses to start, because reports made by a pull request's code could be saved where every run reads them. `workflow_run` and `issue_comment` workflows also run in the default branch's scope; GitHub gives them read-only cache access unless the workflow sets `cache-mode: write`. Never give such a workflow `cache-mode: write` if it runs flakeledger on reports from a pull request.
 - **Untrusted reports.** JUnit reports are written by the code under test, so they are treated as hostile. They are parsed with the standard library's ElementTree parser, without building a tree. A report with a DOCTYPE is refused before anything it declares is used, which rules out entity expansion ("billion laughs") and external entities. Reports over 64 MiB or with elements nested more than 1,000 deep are refused, so are symbolic links, folders and other files that are not regular files, and glob patterns never follow a symbolic link below the part without wildcards.
 - **No script injection.** Inputs reach the action's scripts only as environment variables, never as text in them, and report paths are passed as arguments after `--`, never through a shell. The actions it uses are pinned to full commit SHAs.
-- **Output.** Test names are printed with control characters escaped. In the action, workflow commands are stopped while the report is printed, so a test named `::error::…` or `##[add-mask]…` cannot add annotations, masks or other commands. In the job summary, test names and commits from the history are shown as code, so they cannot add HTML, links or table columns, and GitHub turns no `@name` or `#1` in them into a mention or an issue link.
+- **Output.** Test names are printed with control characters escaped. In the action, workflow commands are stopped while the report is printed, so a test named `::error::…` or `##[add-mask]…` cannot add annotations, masks or other commands. In the job summary and the pull request comment, test names and commits from the history are shown as code, so they cannot add HTML, links or table columns, and GitHub turns no `@name` or `#1` in them into a mention or an issue link. The comment step edits only a comment that the workflow's token wrote and that starts with the history's marker.
 
 ## Limits
 
@@ -192,11 +215,7 @@ uv run ruff check . && uv run ruff format --check . && uv run ty check
 uv run pytest
 ```
 
-The tests run offline. They read JUnit reports as pytest, Jest, Surefire, Gradle, go-junit-report and PHPUnit write them, and run the action's own scripts with bash against a stand-in runner environment. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-
-## Roadmap
-
-- An optional pull request comment with the report
+The tests run offline. They read JUnit reports as pytest, Jest, Surefire, Gradle, go-junit-report and PHPUnit write them, and run the action's own scripts with bash against a stand-in runner environment. The pull request comment's tests run the comment step's filter with `jq`, which GitHub-hosted runners have. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
