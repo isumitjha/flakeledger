@@ -4,6 +4,8 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.2.0]
+
 ### Added
 
 - The action input `comment` posts the report on the pull request when a run has failures, and edits that comment in later runs. It needs `pull-requests: write`; without it, as on pull requests from forks, the step logs a warning and its result does not change.
