@@ -4,6 +4,10 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Changed
+
+- A test is judged by its flip rate only once it has 20 passing or failing results in the history; `report --min-runs` and the action input `min-runs` change the number. Before, one real break in a short history could make the test's next failure count as known flaky. Passing and failing on the same commit still makes a test flaky at once. The action refuses a `min-runs` above `keep`, which would turn the flip rate off.
+
 ## [0.1.0]
 
 ### Added

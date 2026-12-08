@@ -88,25 +88,32 @@ def test_flip_rate_is_flips_per_pair_of_consecutive_results(outcomes, flips, rat
 def test_a_flip_rate_equal_to_the_threshold_is_not_flaky():
     found = stats(history_of("pppppfppppp"), ("c", "t"))  # 2 flips in 10 pairs
     assert found.rate == 0.2
-    assert not found.flaky(0.2)
-    assert found.flaky(0.19)
+    assert not found.flaky(0.2, 1)
+    assert found.flaky(0.19, 1)
 
 
 def test_passing_and_failing_on_one_commit_is_flaky_whatever_the_flip_rate():
     found = stats(history_of("ppfpp", ["a", "b", "b", "c", "d"]), ("c", "t"))
     assert found.commits == ("b",)
-    assert found.flaky(1.0)
+    assert found.flaky(1.0, 100)
 
 
 def test_runs_without_a_commit_are_not_taken_for_one_commit():
     found = stats(history_of("pf", [None, None]), ("c", "t"))
     assert found.commits == ()
-    assert not found.flaky(1.0)
+    assert not found.flaky(1.0, 1)
 
 
 def test_skips_on_a_commit_do_not_count_as_passing_there():
     found = stats(history_of("sf", ["a", "a"]), ("c", "t"))
-    assert not found.flaky(1.0)
+    assert not found.flaky(1.0, 1)
+
+
+def test_the_flip_rate_counts_only_with_enough_results():
+    found = stats(history_of("p-psf"), ("c", "t"))  # 3 results: pass, pass, fail
+    assert found.rate == 0.5
+    assert found.flaky(0.2, 3)
+    assert not found.flaky(0.2, 4)
 
 
 @pytest.mark.parametrize(
@@ -231,11 +238,11 @@ def test_a_failure_that_passed_and_failed_before_is_known_flaky(run, capsys, tmp
     for i, outcome in enumerate(["pass", "fail", "pass", "fail"]):
         history = run(str(i), {"a::flaky": outcome, "a::stable": "pass"})
     current = junit(tmp_path / "current.xml", {"a::flaky": "fail", "a::stable": "fail"})
-    code, out, _ = flakeledger(capsys, "report", "--history", history, current)
+    code, out, _ = flakeledger(capsys, "report", "--history", history, "--min-runs", 4, current)
     assert code == 1
     assert out == (
-        "flakeledger: 4 runs in the history, 1 flaky test (flip rate above 0.2, or passed and "
-        "failed on one commit):\n"
+        "flakeledger: 4 runs in the history, 1 flaky test (flip rate above 0.2 in 4 or more "
+        "results, or passed and failed on one commit):\n"
         "  a::flaky  flip rate 1.00: 3 flips in 4 runs\n"
         "\n"
         "This run: 2 failures, 1 new:\n"
@@ -250,9 +257,19 @@ def test_a_run_whose_failures_are_all_known_flaky_exits_zero(run, capsys, tmp_pa
     for i, outcome in enumerate(["pass", "fail", "pass"]):
         history = run(str(i), {"a::flaky": outcome})
     current = junit(tmp_path / "current.xml", {"a::flaky": "fail", "a::other": "pass"})
-    code, out, _ = flakeledger(capsys, "report", "--history", history, current)
+    code, out, _ = flakeledger(capsys, "report", "--history", history, "--min-runs", 3, current)
     assert code == 0
     assert out.endswith("\nNo new failures: every failure is a known flaky test.\n")
+
+
+def test_by_default_a_short_history_does_not_make_a_real_break_look_flaky(run, capsys, tmp_path):
+    for i, outcome in enumerate(["pass", "pass", "fail"]):
+        history = run(str(i), {"a::broken": outcome})
+    current = junit(tmp_path / "current.xml", {"a::broken": "fail"})
+    code, out, _ = flakeledger(capsys, "report", "--history", history, current)
+    assert code == 1
+    assert "  new          a::broken  2 passed, 1 failed in the history\n" in out
+    assert flakeledger(capsys, "report", "--history", history, "--min-runs", 3, current)[0] == 0
 
 
 def test_a_run_without_failures_exits_zero(run, capsys, tmp_path):
@@ -284,8 +301,8 @@ def test_report_without_reports_only_lists_flaky_tests(run, capsys):
     code, out, _ = flakeledger(capsys, "report", "--history", history, "--threshold", "1")
     assert code == 0
     assert out == (
-        "flakeledger: 2 runs in the history, 1 flaky test (flip rate above 1, or passed and "
-        "failed on one commit):\n"
+        "flakeledger: 2 runs in the history, 1 flaky test (flip rate above 1 in 20 or more "
+        "results, or passed and failed on one commit):\n"
         "  a::t  flip rate 1.00: 1 flip in 2 runs; passed and failed on abc\n"
     )
 
@@ -294,7 +311,8 @@ def test_flaky_tests_are_listed_with_the_highest_flip_rate_first(run, capsys):
     low, high, words = "ppffp", "pfpfp", {"p": "pass", "f": "fail"}
     for i in range(5):
         history = run(str(i), {"a::a_low": words[low[i]], "a::z_high": words[high[i]]})
-    code, out, _ = flakeledger(capsys, "report", "--history", history, "--threshold", "0.3")
+    args = ("--threshold", "0.3", "--min-runs", 5)
+    code, out, _ = flakeledger(capsys, "report", "--history", history, *args)
     assert code == 0
     assert out.splitlines()[1:] == [
         "  a::z_high  flip rate 1.00: 4 flips in 5 runs",
@@ -331,6 +349,7 @@ def test_json_output(run, capsys, tmp_path):
     assert json.loads(out) == {
         "runs": 2,
         "threshold": 0.2,
+        "min_runs": 20,
         "flaky": [flaky],
         "current": {
             "failures": [
@@ -382,8 +401,8 @@ def test_markdown_shows_names_and_commits_as_code(run, capsys, tmp_path):
             "1 new failure: not known to be flaky.",
             "",
             (
-                "2 runs in the history, 6 flaky tests (flip rate above 0.2, or passed and failed "
-                "on one commit)."
+                "2 runs in the history, 6 flaky tests (flip rate above 0.2 in 20 or more results, "
+                "or passed and failed on one commit)."
             ),
             "",
             "| Failure in this run | Verdict | History |",
@@ -446,7 +465,8 @@ def test_github_mode_writes_the_summary_and_outputs(run, capsys, tmp_path, monke
         history = run(str(i), {"a::flaky": outcome})
     hostile = "::error title=x::pwned\n::add-mask::secret ##[warning]y"
     current = junit(tmp_path / "current.xml", {"a::flaky": "fail", ("a", hostile): "fail"})
-    code, out, _ = flakeledger(capsys, "report", "--github", "--history", history, current)
+    args = ("--min-runs", 3, "--history", history, current)
+    code, out, _ = flakeledger(capsys, "report", "--github", *args)
     assert code == 1
     assert commands(out) == ["error"]
     assert out.endswith("::error title=flakeledger::1 new failure: not known to be flaky.\n")
@@ -729,6 +749,7 @@ def test_record_creates_missing_folders_and_prints_a_summary(capsys, tmp_path):
         (["record", "--history", "h.json", "--run", " ", "r.xml"], "--run is empty"),
         (["report", "--history", "h.json", "--threshold", "1.5"], "--threshold"),
         (["report", "--history", "h.json", "--threshold", "nan"], "--threshold"),
+        (["report", "--history", "h.json", "--min-runs", "0"], "--min-runs"),
         (["report", "--history", "h.json", "--json", "--markdown"], "not allowed with"),
         (["report"], "--history"),
         ([], "the following arguments are required: COMMAND"),

@@ -23,6 +23,12 @@ inputs:
     description: A test whose flip rate is above this number from 0 to 1 is flaky.
     required: false
     default: "0.2"
+  min-runs:
+    description: >-
+      A test is judged by its flip rate only once it has at least this many passing or failing
+      results in the history. It cannot be above keep.
+    required: false
+    default: "20"
   commit:
     description: Commit that the tests ran on.
     required: false
@@ -104,12 +110,19 @@ runs:
         FLAKELEDGER_FILES: ${{ inputs.files }}
         FLAKELEDGER_KEEP: ${{ inputs.keep }}
         FLAKELEDGER_THRESHOLD: ${{ inputs.threshold }}
+        FLAKELEDGER_MIN_RUNS: ${{ inputs.min-runs }}
         FLAKELEDGER_COMMIT: ${{ inputs.commit }}
         FLAKELEDGER_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
         # This run's own key: another job of the run saved a history with the same name.
         if [[ $FLAKELEDGER_SAVED == true ]]; then
           echo "::error title=flakeledger::another job of this workflow run already saved a history with this name; give each job and matrix leg its own name"
+          exit 2
+        fi
+        # Checked as digits first: bash arithmetic would run code hidden in other text.
+        if [[ $FLAKELEDGER_KEEP =~ ^[0-9]+$ && $FLAKELEDGER_MIN_RUNS =~ ^[0-9]+$ ]] \
+          && (( 10#$FLAKELEDGER_KEEP < 10#$FLAKELEDGER_MIN_RUNS )); then
+          echo "::error title=flakeledger::keep ($FLAKELEDGER_KEEP) is below min-runs ($FLAKELEDGER_MIN_RUNS), so the history could never hold enough results to judge a test by its flip rate"
           exit 2
         fi
         if [[ -n $FLAKELEDGER_FOUND && -z $FLAKELEDGER_RESTORED ]]; then
@@ -130,7 +143,8 @@ runs:
         # Report first: this run is judged by the history before it, and is recorded afterwards.
         status=0
         "${flakeledger[@]}" report --github --history "$FLAKELEDGER_HISTORY" \
-          --commit "$FLAKELEDGER_COMMIT" --threshold "$FLAKELEDGER_THRESHOLD" -- "${files[@]}" \
+          --commit "$FLAKELEDGER_COMMIT" --threshold "$FLAKELEDGER_THRESHOLD" \
+          --min-runs "$FLAKELEDGER_MIN_RUNS" -- "${files[@]}" \
           || status=$?
         if (( status < 2 )); then
           if "${flakeledger[@]}" record --github --history "$FLAKELEDGER_HISTORY" \
