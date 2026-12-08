@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -134,9 +135,11 @@ def junit(path, cases):
     path.write_text(f"<testsuite>{body}</testsuite>")
 
 
-def step(runner, tmp_path, files, attempt, restored=True, keep="50", min_runs="3"):
+def step(runner, tmp_path, files, attempt, restored=True, comment="false", **settings):
     """Run the action's main step for one run, and return its exit code, outputs and summary.
-    The cache found the history if there is one, and restored it if `restored`."""
+    The cache found the history if there is one, and restored it if `restored`. `settings`
+    overrides keep, min_runs and comment_file."""
+    settings = {"keep": "50", "min_runs": "3", "comment_file": "comment.md"} | settings
     for name in ("output", "summary.md"):
         (tmp_path / name).unlink(missing_ok=True)
     found = (
@@ -148,11 +151,13 @@ def step(runner, tmp_path, files, attempt, restored=True, keep="50", min_runs="3
         "FLAKELEDGER_RESTORED": found if restored else "",
         "FLAKELEDGER_PYTHON": sys.executable,
         "FLAKELEDGER_FILES": files,
-        "FLAKELEDGER_KEEP": keep,
+        "FLAKELEDGER_KEEP": settings["keep"],
         "FLAKELEDGER_THRESHOLD": "0.2",
-        "FLAKELEDGER_MIN_RUNS": min_runs,
+        "FLAKELEDGER_MIN_RUNS": settings["min_runs"],
         "FLAKELEDGER_COMMIT": f"commit{attempt}",
         "FLAKELEDGER_RUN": f"100-{attempt}",
+        "FLAKELEDGER_COMMENT": comment,
+        "FLAKELEDGER_COMMENT_FILE": str(tmp_path / settings["comment_file"]),
     }
     result = bash(scripts(ACTION)["run"], env, tmp_path / "work")
     summary = tmp_path / "summary.md"
@@ -250,3 +255,147 @@ def test_files_must_name_a_report(runner, tmp_path):
 
 def test_the_last_step_exits_with_the_status():
     assert list(scripts(ACTION).values())[-1] == 'exit "$FLAKELEDGER_STATUS"\n'
+
+
+def test_the_report_for_a_comment_is_written_before_the_run_is_recorded(runner, tmp_path):
+    junit(tmp_path / "work" / "junit.xml", {"t": "fail"})
+    step(runner, tmp_path, "junit.xml", 1)
+    assert not (tmp_path / "comment.md").exists()
+    (tmp_path / "comment.md").write_text("a report from an earlier use of the action")
+    (tmp_path / "comment.md").chmod(0o444)
+    _, found, summary = step(runner, tmp_path, "junit.xml", 2, comment="true")
+    assert (found["status"], found["comment"]) == ("1", "true")
+    comment = (tmp_path / "comment.md").read_text()
+    assert comment == summary.removeprefix("\n")
+    assert "| ` c::t ` | new | 0 passed, 1 failed in the history |" in comment
+
+
+def test_no_comment_without_a_report_from_this_run(runner, tmp_path):
+    junit(tmp_path / "work" / "junit.xml", {"t": "fail"})
+    _, found, _ = step(runner, tmp_path, "junit.xml", 1)
+    assert "comment" not in found
+    (tmp_path / "comment.md").write_text("a report from an earlier use of the action")
+    (tmp_path / "work" / "junit.xml").write_text("<testsuite>")
+    _, found, _ = step(runner, tmp_path, "junit.xml", 2, comment="true")
+    assert found == {"status": "2"}
+    junit(tmp_path / "work" / "junit.xml", {"t": "fail"})
+    missing = "missing/comment.md"  # its folder does not exist, so it cannot be written
+    result, found, _ = step(runner, tmp_path, "junit.xml", 3, comment="true", comment_file=missing)
+    assert result.returncode == 0, result.stderr
+    assert "comment" not in found
+    assert found["status"] == "1"
+
+
+def test_the_comment_step_runs_only_after_a_report_was_written():
+    lines = ACTION.splitlines()
+    start = lines.index("    - id: comment")
+    assert lines[start + 1] == (
+        "      if: steps.run.outputs.comment == 'true' && github.event_name == 'pull_request'"
+    )
+    # Compared without case, as `if:` compares, so `True` is true for both.
+    assert "        FLAKELEDGER_COMMENT: ${{ inputs.comment == 'true' }}" in lines
+
+
+GH = """#!{python}
+import json, os, subprocess, sys
+args = sys.argv[1:]
+entry = {{"args": args, "marker": os.environ.get("FLAKELEDGER_MARKER")}}
+for arg in args:
+    if arg.startswith("body=@"):
+        entry["body"] = open(arg[6:]).read()
+with open(os.environ["FAKE_GH_LOG"], "a") as log:
+    log.write(json.dumps(entry) + "\\n")
+listing = "--paginate" in args
+if os.environ.get("FAKE_GH_FAIL") == ("list" if listing else "write"):
+    sys.exit(1)
+if listing:  # gh applies --jq to the response; this runs the same filter with jq
+    jq = args[args.index("--jq") + 1]
+    comments = os.environ["FAKE_GH_COMMENTS"]
+    sys.exit(subprocess.run([os.environ["FAKE_GH_JQ"], jq, comments]).returncode)
+"""
+
+
+def comment(runner, tmp_path, new="1", known="0", comments=(), fail=""):
+    """Run the action's comment step with a stand-in for gh that lists `comments`, and return
+    its result and calls."""
+    jq = shutil.which("jq")
+    assert jq, "these tests run the comment filter with jq, which GitHub-hosted runners have"
+    (tmp_path / "comments.json").write_text(json.dumps(list(comments)))
+    gh = Path(runner["PATH"].split(os.pathsep)[0]) / "gh"
+    gh.write_text(GH.format(python=sys.executable))
+    gh.chmod(0o755)
+    log = tmp_path / "gh.jsonl"
+    log.unlink(missing_ok=True)
+    (tmp_path / "comment.md").write_text("### flakeledger\n")
+    env = runner | {
+        "GITHUB_REPOSITORY": "octo/repo",
+        "RUNNER_TEMP": str(tmp_path),
+        "GH_TOKEN": "token",
+        "FLAKELEDGER_PR": "7",
+        "FLAKELEDGER_KEY": "flakeledger-0123456789abcdef",
+        "FLAKELEDGER_NEW": new,
+        "FLAKELEDGER_KNOWN": known,
+        "FLAKELEDGER_COMMENT_FILE": str(tmp_path / "comment.md"),
+        "FAKE_GH_LOG": str(log),
+        "FAKE_GH_COMMENTS": str(tmp_path / "comments.json"),
+        "FAKE_GH_JQ": jq,
+        "FAKE_GH_FAIL": fail,
+    }
+    result = bash(scripts(ACTION)["comment"], env, tmp_path)
+    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    return result, calls
+
+
+MARKER = "<!-- flakeledger flakeledger-0123456789abcdef -->"
+BOT = {"login": "github-actions[bot]"}
+OTHERS = [
+    {"id": 1, "user": {"login": "mallory"}, "body": f"{MARKER}\nwritten by someone else"},
+    {"id": 2, "user": BOT, "body": "<!-- flakeledger flakeledger-ffffffffffffffff -->\nother"},
+    {"id": 4, "user": BOT, "body": "a comment from another workflow"},
+    {"id": 5, "user": BOT, "body": f"quoting {MARKER}"},
+]
+OURS = [{"id": 3, "user": BOT, "body": f"{MARKER}\nold"}, {"id": 6, "user": BOT, "body": MARKER}]
+
+
+def test_comment_is_posted_when_the_run_has_failures(runner, tmp_path):
+    result, calls = comment(runner, tmp_path)
+    assert result.returncode == 0, result.stderr
+    listing, post = calls
+    assert listing["args"][:3] == ["api", "--paginate", "repos/octo/repo/issues/7/comments"]
+    assert "startswith(env.FLAKELEDGER_MARKER)" in listing["args"][-1]
+    assert listing["marker"] == MARKER
+    assert post["args"][:4] == ["api", "--method", "POST", "repos/octo/repo/issues/7/comments"]
+    assert post["body"] == f"{MARKER}\n### flakeledger\n"
+
+
+def test_comment_edits_only_this_historys_latest_comment(runner, tmp_path):
+    comments = [OURS[0], *OTHERS[1:], OURS[1], OTHERS[0]]  # the last one is someone else's
+    result, calls = comment(runner, tmp_path, new="0", known="0", comments=comments)
+    assert result.returncode == 0, result.stderr
+    assert calls[1]["args"][:4] == ["api", "--method", "PATCH", "repos/octo/repo/issues/comments/6"]
+
+
+def test_other_comments_are_never_edited(runner, tmp_path):
+    result, calls = comment(runner, tmp_path, comments=OTHERS)
+    assert result.returncode == 0, result.stderr
+    assert calls[1]["args"][:4] == ["api", "--method", "POST", "repos/octo/repo/issues/7/comments"]
+
+
+def test_no_comment_without_failures_or_an_earlier_comment(runner, tmp_path):
+    result, calls = comment(runner, tmp_path, new="0", known="0", comments=OTHERS)
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("fail", "message"),
+    [
+        ("list", "could not read the pull request's comments"),
+        ("write", "the job needs pull-requests: write, which runs from forks do not get"),
+    ],
+)
+def test_a_comment_that_cannot_be_posted_is_a_warning(runner, tmp_path, fail, message):
+    result, _ = comment(runner, tmp_path, known="1", fail=fail)
+    assert result.returncode == 0
+    assert "::warning title=flakeledger::" in result.stdout
+    assert message in result.stdout

@@ -6,6 +6,7 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ### Added
 
+- The action input `comment` posts the report on the pull request when a run has failures, and edits that comment in later runs. It needs `pull-requests: write`; without it, as on pull requests from forks, the step logs a warning and its result does not change.
 - A test that failed and then passed on a retry in one run is recorded as such, with the letter `r`: Surefire's `<flakyFailure>` and `<flakyError>`, and a test that one `<testsuite>` reports with a failure and a pass, as Gradle's test-retry plugin writes it. It is flaky, and it is not a failure of the run it passed in: `report` lists it as retried. Across test suites a test still keeps its worst result.
 
 ### Changed

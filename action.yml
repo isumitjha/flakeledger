@@ -33,6 +33,12 @@ inputs:
     description: Commit that the tests ran on.
     required: false
     default: ${{ github.sha }}
+  comment:
+    description: >-
+      `true` to post the report as a comment on the pull request when the run has failures, and
+      to keep that comment up to date in later runs. Needs `pull-requests: write`.
+    required: false
+    default: "false"
 
 outputs:
   new-failures:
@@ -113,6 +119,9 @@ runs:
         FLAKELEDGER_MIN_RUNS: ${{ inputs.min-runs }}
         FLAKELEDGER_COMMIT: ${{ inputs.commit }}
         FLAKELEDGER_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+        # The expression compares as `if:` does, ignoring case, and gives true or false.
+        FLAKELEDGER_COMMENT: ${{ inputs.comment == 'true' }}
+        FLAKELEDGER_COMMENT_FILE: ${{ runner.temp }}/flakeledger-comment.md
       run: |
         # This run's own key: another job of the run saved a history with the same name.
         if [[ $FLAKELEDGER_SAVED == true ]]; then
@@ -140,12 +149,20 @@ runs:
           exit 2
         fi
         flakeledger=("$FLAKELEDGER_PYTHON" -I "$GITHUB_ACTION_PATH/src/flakeledger/cli.py")
+        options=(--history "$FLAKELEDGER_HISTORY" --commit "$FLAKELEDGER_COMMIT" \
+          --threshold "$FLAKELEDGER_THRESHOLD" --min-runs "$FLAKELEDGER_MIN_RUNS" -- "${files[@]}")
         # Report first: this run is judged by the history before it, and is recorded afterwards.
         status=0
-        "${flakeledger[@]}" report --github --history "$FLAKELEDGER_HISTORY" \
-          --commit "$FLAKELEDGER_COMMIT" --threshold "$FLAKELEDGER_THRESHOLD" \
-          --min-runs "$FLAKELEDGER_MIN_RUNS" -- "${files[@]}" \
-          || status=$?
+        "${flakeledger[@]}" report --github "${options[@]}" || status=$?
+        if (( status < 2 )) && [[ $FLAKELEDGER_COMMENT == true ]]; then
+          # Never a report left by an earlier use of the action in this job.
+          rm -f -- "$FLAKELEDGER_COMMENT_FILE"
+          # Its exit status repeats the one above; what counts is whether it wrote a report.
+          "${flakeledger[@]}" report --markdown "${options[@]}" > "$FLAKELEDGER_COMMENT_FILE" || true
+          if [[ -s $FLAKELEDGER_COMMENT_FILE ]]; then
+            echo "comment=true" >> "$GITHUB_OUTPUT"
+          fi
+        fi
         if (( status < 2 )); then
           if "${flakeledger[@]}" record --github --history "$FLAKELEDGER_HISTORY" \
             --run "$FLAKELEDGER_RUN" --commit "$FLAKELEDGER_COMMIT" --keep "$FLAKELEDGER_KEEP" \
@@ -161,6 +178,40 @@ runs:
       with:
         path: ${{ runner.temp }}/flakeledger/history.json
         key: ${{ steps.python.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+    - id: comment
+      if: steps.run.outputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FLAKELEDGER_PR: ${{ github.event.pull_request.number }}
+        FLAKELEDGER_KEY: ${{ steps.python.outputs.key }}
+        FLAKELEDGER_NEW: ${{ steps.run.outputs.new-failures }}
+        FLAKELEDGER_KNOWN: ${{ steps.run.outputs.known-flaky }}
+        FLAKELEDGER_COMMENT_FILE: ${{ runner.temp }}/flakeledger-comment.md
+      run: |
+        marker="<!-- flakeledger $FLAKELEDGER_KEY -->"
+        comments="repos/$GITHUB_REPOSITORY/issues/$FLAKELEDGER_PR/comments"
+        # The comment that an earlier run posted for this history: written with this workflow's
+        # token, and starting with the marker.
+        if ! found=$(FLAKELEDGER_MARKER=$marker gh api --paginate "$comments" --jq \
+          '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.FLAKELEDGER_MARKER))) | .id'); then
+          echo "::warning title=flakeledger::could not read the pull request's comments, so the report was not posted"
+          exit 0
+        fi
+        id=$(tail -n 1 <<< "$found")
+        if [[ -z $id && $FLAKELEDGER_NEW == 0 && $FLAKELEDGER_KNOWN == 0 ]]; then
+          exit 0
+        fi
+        body=$RUNNER_TEMP/flakeledger-comment-body.md
+        { echo "$marker"; cat "$FLAKELEDGER_COMMENT_FILE"; } > "$body"
+        if [[ -n $id ]]; then
+          write=(--method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id")
+        else
+          write=(--method POST "$comments")
+        fi
+        if ! gh api "${write[@]}" -F "body=@$body" > /dev/null; then
+          echo "::warning title=flakeledger::could not comment on the pull request; the job needs pull-requests: write, which runs from forks do not get"
+        fi
     - shell: bash
       env:
         FLAKELEDGER_STATUS: ${{ steps.run.outputs.status }}
