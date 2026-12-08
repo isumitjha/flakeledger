@@ -96,11 +96,12 @@ To let the job pass when every failure is a known flaky one, give the test step 
 ## How it works
 
 1. The action restores the newest history with the same `name` from the Actions cache, if there is one. If the cache has one but downloading it fails, the step stops with exit code 2 instead of starting a new history that later runs would continue from; rerun the job.
-2. `flakeledger report` reads this run's reports. Every `<testcase>` is a test, named by its `classname` and `name` attributes, or by its test suite's name and `name` when it has no `classname`. A test passed, failed (`<failure>`), had an error (`<error>`) or was skipped (`<skipped>`). A test reported more than once in a run keeps its worst result: error, then failure, pass and skip.
+2. `flakeledger report` reads this run's reports. Every `<testcase>` is a test, named by its `classname` and `name` attributes, or by its test suite's name and `name` when it has no `classname`. A test passed, failed (`<failure>`), had an error (`<error>`) or was skipped (`<skipped>`). It **passed on a retry** if it has Surefire's `<flakyFailure>` or `<flakyError>`, or if one `<testsuite>` reports it more than once with a failure and a pass, as Gradle's test-retry plugin does. Otherwise a test reported more than once in a run keeps its worst result: error, then failure, retry, pass and skip.
 3. It finds the flaky tests in the history, that is the runs before this one:
    - A test that **passed and failed on the same commit** is flaky, whatever else the history says. This happens when a failed job is rerun, or when a scheduled run tests the same commit again.
+   - A test that **passed on a retry** in any run is flaky too.
    - A test whose **flip rate** is above `threshold` is flaky, once it has at least `min-runs` passing or failing results in the history. A flip is a change from passing to failing or back between two consecutive results of the test. The flip rate is the number of flips divided by the number of pairs of consecutive results. Skips and runs without the test are left out, and an error counts as a failure. For example, pass, pass, fail, pass, skip, fail has 3 flips in 4 pairs (pass, pass, fail, pass, fail): a flip rate of 0.75. A test that broke once and was fixed has 2 flips, which is a flip rate of 0.04 in 50 results.
-4. Each failure in this run is **known flaky** if the test is flaky, or if it passed on this run's commit in an earlier run. Any other failure is **new**, also when the test failed in earlier runs.
+4. Each failure in this run is **known flaky** if the test is flaky, or if it passed on this run's commit in an earlier run. Any other failure is **new**, also when the test failed in earlier runs. A test that passed on a retry in this run is not a failure; it is listed as **retried**, and from the next run on it counts as flaky.
 5. It prints the result to the log and adds it to the job summary.
 6. `flakeledger record` then adds this run to the history: one result per test. It keeps the latest `keep` runs and drops tests that are in none of them. The file is written to a temporary file next to it and moved into place, so it is never left half written.
 7. The action saves the history to the cache under a new key.
@@ -121,7 +122,7 @@ This run: 2 failures, 1 new:
 
 The job summary has the same content as tables, with the flaky tests in a collapsed section.
 
-The history is plain JSON. Each test has one letter per run, oldest first: `p` passed, `f` failed, `e` error, `s` skipped, `-` not in that run.
+The history is plain JSON. Each test has one letter per run, oldest first: `p` passed, `r` failed and then passed on a retry, `f` failed, `e` error, `s` skipped, `-` not in that run.
 
 ```json
 {
@@ -162,8 +163,7 @@ Every run saves the history as a new cache entry, with a key made of a hash of `
 ## Limits
 
 - The flip rate needs history. A test with fewer than `min-runs` passing or failing results is flaky only if it passed and failed on the same commit, so a new history, or a new test, needs at least 20 runs before its flip rate counts. A lower `min-runs` judges sooner, but with few results one real break looks flaky: a test that passed twice and then failed has a flip rate of 0.5, and with `min-runs: 3` its next failure would count as known flaky.
-- A test that failed and then passed on a retry in the same run, such as with Gradle's test-retry plugin, is reported twice and keeps its worst result, a failure. Surefire's `<flakyFailure>`, a failure followed by a passing rerun, counts as a pass.
-- Two different tests with the same classname and name are one test to flakeledger. jest-junit's default classname is the describe blocks and test title, not the file; if two test files use the same ones, add `{filepath}` to its `classNameTemplate`.
+- Two different tests with the same classname and name are one test to flakeledger. In one `<testsuite>`, one of them failing and the other passing looks like a retry; in different test suites, as two Jest test files are, the failure wins. jest-junit's default classname is the describe blocks and test title, not the file; if two test files use the same ones, add `{filepath}` to its `classNameTemplate`.
 - flakeledger only sees failures that the reports show as a `<testcase>`. A test command that fails for another reason, such as a crash, a test file that cannot load, or a coverage threshold, needs the last step shown in [Passing on known flaky failures](#passing-on-known-flaky-failures), and even that cannot notice it when the reports also have known flaky failures.
 - A renamed test starts a new history. Only results are kept, not durations or failure messages.
 - When the cache cannot save, as with read-only cache access, the run is left out of the history, with a warning in the log.
@@ -192,11 +192,10 @@ uv run ruff check . && uv run ruff format --check . && uv run ty check
 uv run pytest
 ```
 
-The tests run offline. They read JUnit reports as pytest, Jest, Surefire, go-junit-report and PHPUnit write them, and run the action's own scripts with bash against a stand-in runner environment. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+The tests run offline. They read JUnit reports as pytest, Jest, Surefire, Gradle, go-junit-report and PHPUnit write them, and run the action's own scripts with bash against a stand-in runner environment. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Roadmap
 
-- Count a test that failed and then passed on a retry in the same run as flaky
 - An optional pull request comment with the report
 
 ## License

@@ -34,12 +34,21 @@ MAX_ROWS = 100  # per table in the Markdown report
 MAX_NAME = 200  # characters of a test name in the Markdown report, and of padding in the text one
 MAX_DEPTH = 1000  # elements nested in a JUnit report
 SUITES = ("testsuites", "testsuite")
-# One letter per test and run. A test reported more than once in a run keeps the highest rank.
-RANK = {"s": 0, "p": 1, "f": 2, "e": 3}
+# One letter per test and run: skipped, passed, failed and then passed on a retry, failed, error.
+# A test reported in several test suites of a run keeps the highest rank.
+RANK = {"s": 0, "p": 1, "r": 2, "f": 3, "e": 4}
 ABSENT = "-"
+PASSING = ("p", "r")
 FAILING = ("f", "e")
-# Elements in a <testcase> that decide its outcome; the first one present wins.
-CHILDREN = (("error", "e"), ("failure", "f"), ("skipped", "s"))
+# Elements in a <testcase> that decide its outcome; the first one present wins. Surefire adds a
+# flakyFailure or flakyError for each failed attempt of a test that then passed on a rerun.
+CHILDREN = (
+    ("error", "e"),
+    ("failure", "f"),
+    ("flakyFailure", "r"),
+    ("flakyError", "r"),
+    ("skipped", "s"),
+)
 MAGIC = re.compile(r"[*?[]")
 
 type Key = tuple[str, str]  # (classname, name)
@@ -130,11 +139,13 @@ class Cases:
     the parser reads it, without building a tree."""
 
     def __init__(self) -> None:
-        self.open: list[tuple[str, str]] = []  # (tag, innermost testsuite name) per open element
+        # (tag, name and number of the innermost testsuite) per open element
+        self.open: list[tuple[str, str, int]] = []
+        self.suites = 0
         self.case: Key | None = None
         self.depth = 0  # of the open testcase
         self.inside: set[str] = set()  # tags of the elements in it
-        self.outcomes: dict[Key, str] = {}
+        self.seen: dict[tuple[int, Key], set[str]] = {}  # outcomes by testsuite and test
 
     def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
         # Refused before anything it declares is used: XML bombs and external entities both need
@@ -142,13 +153,15 @@ class Cases:
         raise Failure("has a DOCTYPE declaration, which JUnit reports do not use")
 
     def start(self, tag: str, attrib: dict[str, str]) -> None:
-        parent, suite = self.open[-1] if self.open else ("", "")
+        parent, suite, number = self.open[-1] if self.open else ("", "", 0)
         if len(self.open) == MAX_DEPTH:
             raise Failure(f"nests elements more than {MAX_DEPTH} deep")
         if not self.open and tag not in SUITES:
             raise Failure(f"is not a JUnit report: it starts with <{tag}>")
         if tag == "testsuite" and parent in ("", *SUITES):
             suite = attrib.get("name", suite)
+            self.suites += 1
+            number = self.suites
         elif tag == "testcase" and parent in SUITES:
             if "name" not in attrib:
                 raise Failure("has a <testcase> without a name")
@@ -157,14 +170,24 @@ class Cases:
             self.depth, self.inside = len(self.open), set()
         elif self.case:
             self.inside.add(tag)
-        self.open.append((tag, suite))
+        self.open.append((tag, suite, number))
 
     def end(self, tag: str) -> None:
-        self.open.pop()
+        _, _, number = self.open.pop()
         if self.case and len(self.open) == self.depth:
             outcome = next((letter for child, letter in CHILDREN if child in self.inside), "p")
-            add(self.outcomes, self.case, outcome)
+            self.seen.setdefault((number, self.case), set()).add(outcome)
             self.case = None
+
+    def outcomes(self) -> dict[Key, str]:
+        """Each test's outcome. A test that failed and passed in one testsuite was retried there,
+        as with Gradle's test-retry plugin. Different testsuites can hold different tests of the
+        same name, so across them the worst outcome wins."""
+        outcomes: dict[Key, str] = {}
+        for (_, key), letters in self.seen.items():
+            retried = not letters.isdisjoint(PASSING) and not letters.isdisjoint(FAILING)
+            add(outcomes, key, "r" if retried else max(letters, key=RANK.__getitem__))
+        return outcomes
 
 
 def parse(path: Path) -> dict[Key, str]:
@@ -180,7 +203,7 @@ def parse(path: Path) -> dict[Key, str]:
         raise Failure(f"{path} has an encoding that cannot be read: {exc}") from exc
     except Failure as exc:
         raise Failure(f"{path} {exc}") from exc
-    return cases.outcomes
+    return cases.outcomes()
 
 
 def expand(patterns: Iterable[str]) -> list[Path]:
@@ -309,6 +332,7 @@ class Stats:
     failed: int  # failures and errors
     flips: int  # changes between passing and failing from one recorded result to the next
     commits: tuple[str, ...] = ()  # commits on which it both passed and failed
+    retried: int = 0  # runs in which it failed and then passed on a retry
 
     @property
     def rate(self) -> float | None:
@@ -317,7 +341,7 @@ class Stats:
         return self.flips / pairs if pairs > 0 else None
 
     def flaky(self, threshold: float, min_runs: int) -> bool:
-        if self.commits:
+        if self.commits or self.retried:
             return True
         # With few results, one real break is enough for a high flip rate.
         rate = self.rate
@@ -329,7 +353,7 @@ def stats(history: History, key: Key) -> Stats:
     runs = [
         (outcome in FAILING, run.commit)
         for outcome, run in zip(outcomes, history.runs, strict=False)
-        if outcome in ("p", *FAILING)
+        if outcome in (*PASSING, *FAILING)
     ]
     flips = sum(a != b for (a, _), (b, _) in itertools.pairwise(runs))
     seen: dict[str, set[bool]] = {}
@@ -338,22 +362,26 @@ def stats(history: History, key: Key) -> Stats:
             seen.setdefault(commit, set()).add(failed)
     commits = tuple(commit for commit, kinds in seen.items() if len(kinds) == 2)
     failed = sum(failed for failed, _ in runs)
-    return Stats(key, len(runs) - failed, failed, flips, commits)
+    return Stats(key, len(runs) - failed, failed, flips, commits, outcomes.count("r"))
 
 
 @dataclass(frozen=True)
 class Current:
-    """A failure in the run being reported."""
+    """A failure in the run being reported, or a test that passed there only on a retry."""
 
     key: Key
-    outcome: str  # "f" or "e"
+    outcome: str  # "f", "e" or "r"
     stats: Stats  # of the test in the history
     flaky: bool  # the history shows it is flaky
     passed_here: bool  # it passed on this run's commit in an earlier run
 
     @property
     def new(self) -> bool:
-        return not (self.flaky or self.passed_here)
+        return self.outcome in FAILING and not (self.flaky or self.passed_here)
+
+    @property
+    def kind(self) -> str:
+        return "retried" if self.outcome == "r" else "new" if self.new else "known flaky"
 
 
 def why(stats: Stats, commit: Callable[[str], str] = str) -> str:
@@ -366,6 +394,8 @@ def why(stats: Stats, commit: Callable[[str], str] = str) -> str:
         shown = ", ".join(commit(sha[:12]) for sha in stats.commits[:3])
         more = f" and {len(stats.commits) - 3} more" if len(stats.commits) > 3 else ""
         reasons.append(f"passed and failed on {shown}{more}")
+    if stats.retried:
+        reasons.append(f"passed on a retry in {count(stats.retried, 'run')}")
     return "; ".join(reasons)
 
 
@@ -385,11 +415,16 @@ class Report:
     threshold: float
     min_runs: int
     flaky: list[Stats]  # flaky tests in the history, highest flip rate first
-    current: list[Current] | None  # failures of the reported run, if its reports were given
+    # failures and retried tests of the reported run, if its reports were given
+    current: list[Current] | None
 
     @property
     def new(self) -> int:
         return sum(failure.new for failure in self.current or [])
+
+    @property
+    def failures(self) -> int:
+        return sum(failure.outcome in FAILING for failure in self.current or [])
 
     def verdict(self) -> tuple[int, str]:
         """(exit status, summary) for the reported run."""
@@ -397,8 +432,10 @@ class Report:
             return 0, ""
         if self.new:
             return 1, f"{count(self.new, 'new failure')}: not known to be flaky."
-        if self.current:
+        if self.failures:
             return 0, "No new failures: every failure is a known flaky test."
+        if self.current:
+            return 0, "No failures in this run: every test that failed passed on a retry."
         return 0, "No failures in this run."
 
     def overview(self) -> str:
@@ -427,13 +464,14 @@ def as_text(report: Report) -> str:
     pad = width(stats.key for stats in report.flaky)
     lines += [f"  {display(label(s.key)):<{pad}}  {why(s)}" for s in report.flaky]
     if report.current is not None:
-        failures = count(len(report.current), "failure")
-        lines += ["", f"This run: {failures}, {report.new} new{':' if report.current else '.'}"]
+        retried = len(report.current) - report.failures
+        tally = f"{count(report.failures, 'failure')}, {report.new} new"
+        tally += f", {retried} retried" if retried else ""
+        lines += ["", f"This run: {tally}{':' if report.current else '.'}"]
         pad = width(failure.key for failure in report.current)
         for failure in report.current:
-            kind = "new" if failure.new else "known flaky"
             name = display(label(failure.key))
-            lines.append(f"  {kind:<11}  {name:<{pad}}  {history_note(failure)}")
+            lines.append(f"  {failure.kind:<11}  {name:<{pad}}  {history_note(failure)}")
         lines += ["", report.verdict()[1]]
     return "".join(display(line) + "\n" for line in lines)
 
@@ -445,10 +483,7 @@ def as_markdown(report: Report) -> str:
         text += [summary, ""]
     text += [report.overview() + ".", ""]
     if report.current:
-        rows = [
-            [code(label(f.key)), "new" if f.new else "known flaky", history_note(f, code)]
-            for f in report.current
-        ]
+        rows = [[code(label(f.key)), f.kind, history_note(f, code)] for f in report.current]
         text += table(["Failure in this run", "Verdict", "History"], rows)
     if report.flaky:
         text += [f"<details><summary>{count(len(report.flaky), 'flaky test')}</summary>", ""]
@@ -470,6 +505,7 @@ def as_json(report: Report) -> str:
             "flips": stats.flips,
             "flip_rate": None if stats.rate is None else round(stats.rate, 4),
             "passed_and_failed_on": list(stats.commits),
+            "retried_runs": stats.retried,
         }
 
     data: dict[str, object] = {
@@ -489,8 +525,10 @@ def as_json(report: Report) -> str:
                 "passed_on_this_commit": f.passed_here,
             }
             for f in report.current
+            if f.outcome in FAILING
         ]
-        data["current"] = {"failures": failures, "new": report.new}
+        retried = [test(f.stats) for f in report.current if f.outcome == "r"]
+        data["current"] = {"failures": failures, "new": report.new, "retried": retried}
     return json.dumps(data, indent=2) + "\n"
 
 
@@ -503,7 +541,7 @@ def report(args: Namespace) -> int:
     if args.files:
         current = []
         for key, outcome in sorted(results(args.files).items()):
-            if outcome in FAILING:
+            if outcome in (*FAILING, "r"):
                 outcomes = zip(history.tests.get(key, ""), history.runs, strict=False)
                 passed_here = any(
                     outcome == "p" and run.commit == args.commit for outcome, run in outcomes
@@ -511,7 +549,7 @@ def report(args: Namespace) -> int:
                 found = stats(history, key)
                 flaky_here = found.flaky(args.threshold, args.min_runs)
                 current.append(Current(key, outcome, found, flaky_here, passed_here))
-        current.sort(key=lambda failure: (not failure.new, failure.key))
+        current.sort(key=lambda failure: (not failure.new, failure.outcome == "r", failure.key))
     result = Report(len(history.runs), args.threshold, args.min_runs, flaky, current)
     status, summary = result.verdict()
     render = {"text": as_text, "json": as_json, "markdown": as_markdown}[args.format]
@@ -524,7 +562,7 @@ def report(args: Namespace) -> int:
                 file.write("\n" + as_markdown(result))
         if path := os.environ.get("GITHUB_OUTPUT"):
             with open(path, "a", encoding="utf-8") as file:
-                known = len(current or []) - result.new
+                known = result.failures - result.new
                 file.write(f"new-failures={result.new}\nknown-flaky={known}\nflaky={len(flaky)}\n")
         if status:
             print(f"::error title=flakeledger::{escape(summary)}", flush=True)
