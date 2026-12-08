@@ -4,6 +4,10 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- A test that failed and then passed on a retry in one run is recorded as such, with the letter `r`: Surefire's `<flakyFailure>` and `<flakyError>`, and a test that one `<testsuite>` reports with a failure and a pass, as Gradle's test-retry plugin writes it. It is flaky, and it is not a failure of the run it passed in: `report` lists it as retried. Across test suites a test still keeps its worst result.
+
 ### Changed
 
 - A test is judged by its flip rate only once it has 20 passing or failing results in the history; `report --min-runs` and the action input `min-runs` change the number. Before, one real break in a short history could make the test's next failure count as known flaky. Passing and failing on the same commit still makes a test flaky at once. The action refuses a `min-runs` above `keep`, which would turn the flip rate off.

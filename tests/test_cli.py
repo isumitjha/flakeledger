@@ -109,6 +109,12 @@ def test_skips_on_a_commit_do_not_count_as_passing_there():
     assert not found.flaky(1.0, 1)
 
 
+def test_a_retry_makes_a_test_flaky_and_counts_as_a_pass():
+    found = stats(history_of("pppr"), ("c", "t"))
+    assert (found.passed, found.failed, found.flips, found.retried) == (4, 0, 0, 1)
+    assert found.flaky(1.0, 100)
+
+
 def test_the_flip_rate_counts_only_with_enough_results():
     found = stats(history_of("p-psf"), ("c", "t"))  # 3 results: pass, pass, fail
     assert found.rate == 0.5
@@ -140,14 +146,22 @@ def test_the_flip_rate_counts_only_with_enough_results():
             },
         ),
         (
-            "junit5.xml",  # a bare <testsuite>; a flakyFailure passed on a rerun
+            "junit5.xml",  # a bare <testsuite>; a flakyFailure, then a pass on a rerun
             {
                 ("com.example.CalculatorTest", "addsNumbers()"): "p",
                 ("com.example.CalculatorTest", "dividesNumbers()"): "f",
                 ("com.example.CalculatorTest", "readsConfig()"): "e",
                 ("com.example.CalculatorTest", "addsMany(int, int)[1]"): "p",
                 ("com.example.CalculatorTest", "usesGpu()"): "s",
-                ("com.example.CalculatorTest", "timesOutSometimes()"): "p",
+                ("com.example.CalculatorTest", "timesOutSometimes()"): "r",
+            },
+        ),
+        (
+            "gradle.xml",  # test-retry writes each attempt as a <testcase>
+            {
+                ("com.example.NetworkTest", "fetchesProfile()"): "r",
+                ("com.example.NetworkTest", "parsesHeaders()"): "p",
+                ("com.example.NetworkTest", "retriesOnReset()"): "f",
             },
         ),
         (
@@ -182,6 +196,31 @@ def test_a_test_reported_twice_in_a_run_keeps_its_worst_outcome(tmp_path):
         ("c", "t1"): "f",
         ("c", "t2"): "p",
         ("c", "t3"): "e",
+    }
+
+
+def test_a_failure_and_a_pass_in_one_testsuite_is_a_retry(tmp_path):
+    report = tmp_path / "r.xml"
+    report.write_text(
+        '<testsuites><testsuite name="one">'
+        '<testcase classname="c" name="retried"><failure/></testcase>'
+        '<testcase classname="c" name="retried"><error/></testcase>'
+        '<testcase classname="c" name="retried"/>'
+        '<testcase classname="c" name="broken"><failure/></testcase>'
+        '<testcase classname="c" name="broken"><failure/></testcase>'
+        '<testcase classname="c" name="flaky"><flakyError/></testcase>'
+        '<testcase classname="c" name="rerun"><failure/><rerunFailure/></testcase>'
+        '<testcase classname="c" name="same"/>'
+        '</testsuite><testsuite name="two">'
+        '<testcase classname="c" name="same"><failure/></testcase>'
+        "</testsuite></testsuites>"
+    )
+    assert cli.parse(report) == {
+        ("c", "retried"): "r",
+        ("c", "broken"): "f",
+        ("c", "flaky"): "r",
+        ("c", "rerun"): "f",
+        ("c", "same"): "f",  # different tests of one name in two suites: the worst wins
     }
 
 
@@ -272,6 +311,51 @@ def test_by_default_a_short_history_does_not_make_a_real_break_look_flaky(run, c
     assert flakeledger(capsys, "report", "--history", history, "--min-runs", 3, current)[0] == 0
 
 
+def test_a_test_that_passed_on_a_retry_is_not_a_failure(run, capsys, tmp_path):
+    history = run("1", {"a::t": "pass", "a::u": "pass"}, commit="c1")
+    code, out, _ = flakeledger(
+        capsys, "report", "--history", history, FIXTURES / "gradle.xml", FIXTURES / "go.xml"
+    )
+    assert code == 1
+    assert out.splitlines()[2:6] == [
+        "This run: 2 failures, 2 new, 1 retried:",
+        "  new          com.example.NetworkTest::retriesOnReset()  not in the history",
+        "  new          example.com/calc::TestDivide               not in the history",
+        "  retried      com.example.NetworkTest::fetchesProfile()  not in the history",
+    ]
+    retried = tmp_path / "retried.xml"
+    retried.write_text(
+        '<testsuite><testcase classname="a" name="u"><failure/></testcase>'
+        '<testcase classname="a" name="u"/></testsuite>'
+    )
+    code, out, _ = flakeledger(capsys, "report", "--history", history, retried)
+    assert code == 0
+    assert out.endswith("\nNo failures in this run: every test that failed passed on a retry.\n")
+    code, out, _ = flakeledger(capsys, "report", "--history", history, "--json", retried)
+    assert json.loads(out)["current"]["retried"][0]["name"] == "u"
+
+
+def test_a_retry_in_the_history_makes_a_test_known_flaky(run, capsys, tmp_path):
+    history = run("1", {"a::t": "pass"}, commit="c1")
+    retried = tmp_path / "retried.xml"
+    retried.write_text(
+        '<testsuite><testcase classname="a" name="t"><failure/></testcase>'
+        '<testcase classname="a" name="t"/></testsuite>'
+    )
+    code, _, err = flakeledger(
+        capsys, "record", "--history", history, "--run", "2", "--commit", "c2", retried
+    )
+    assert code == 0, err
+    assert json.loads(history.read_text())["tests"] == {"a": {"t": "pr"}}
+    current = junit(tmp_path / "current.xml", {"a::t": "fail"})
+    code, out, _ = flakeledger(capsys, "report", "--history", history, current)
+    assert code == 0
+    assert (
+        "  known flaky  a::t  flip rate 0.00: 0 flips in 2 runs; passed on a retry in 1 run\n"
+        in out
+    )
+
+
 def test_a_run_without_failures_exits_zero(run, capsys, tmp_path):
     history = run("1", {"a::t": "fail"})
     current = junit(tmp_path / "current.xml", {"a::t": "pass", "a::u": "skip"})
@@ -345,6 +429,7 @@ def test_json_output(run, capsys, tmp_path):
         "flips": 1,
         "flip_rate": 1.0,
         "passed_and_failed_on": ["c1"],
+        "retried_runs": 0,
     }
     assert json.loads(out) == {
         "runs": 2,
@@ -361,6 +446,7 @@ def test_json_output(run, capsys, tmp_path):
                     "flips": 0,
                     "flip_rate": None,
                     "passed_and_failed_on": [],
+                    "retried_runs": 0,
                     "outcome": "error",
                     "new": True,
                     "flaky": False,
@@ -375,6 +461,7 @@ def test_json_output(run, capsys, tmp_path):
                 },
             ],
             "new": 1,
+            "retried": [],
         },
     }
 
