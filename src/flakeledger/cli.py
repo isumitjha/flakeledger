@@ -316,8 +316,12 @@ class Stats:
         pairs = self.passed + self.failed - 1
         return self.flips / pairs if pairs > 0 else None
 
-    def flaky(self, threshold: float) -> bool:
-        return bool(self.commits) or (self.rate is not None and self.rate > threshold)
+    def flaky(self, threshold: float, min_runs: int) -> bool:
+        if self.commits:
+            return True
+        # With few results, one real break is enough for a high flip rate.
+        rate = self.rate
+        return rate is not None and self.passed + self.failed >= min_runs and rate > threshold
 
 
 def stats(history: History, key: Key) -> Stats:
@@ -379,6 +383,7 @@ def history_note(failure: Current, commit: Callable[[str], str] = str) -> str:
 class Report:
     runs: int  # in the history
     threshold: float
+    min_runs: int
     flaky: list[Stats]  # flaky tests in the history, highest flip rate first
     current: list[Current] | None  # failures of the reported run, if its reports were given
 
@@ -398,7 +403,8 @@ class Report:
 
     def overview(self) -> str:
         text = f"{count(self.runs, 'run')} in the history, {count(len(self.flaky), 'flaky test')}"
-        rule = f"flip rate above {self.threshold:g}, or passed and failed on one commit"
+        rate = f"flip rate above {self.threshold:g} in {self.min_runs} or more results"
+        rule = f"{rate}, or passed and failed on one commit"
         return f"{text} ({rule})" if self.flaky else text
 
 
@@ -469,6 +475,7 @@ def as_json(report: Report) -> str:
     data: dict[str, object] = {
         "runs": report.runs,
         "threshold": report.threshold,
+        "min_runs": report.min_runs,
         "flaky": [test(stats) for stats in report.flaky],
         "current": None,
     }
@@ -490,7 +497,7 @@ def as_json(report: Report) -> str:
 def report(args: Namespace) -> int:
     history = load(args.history)
     flaky = [stats(history, key) for key in history.tests]
-    flaky = [s for s in flaky if s.flaky(args.threshold)]
+    flaky = [s for s in flaky if s.flaky(args.threshold, args.min_runs)]
     flaky.sort(key=lambda s: (-(s.rate or 0), s.key))
     current = None
     if args.files:
@@ -502,11 +509,10 @@ def report(args: Namespace) -> int:
                     outcome == "p" and run.commit == args.commit for outcome, run in outcomes
                 )
                 found = stats(history, key)
-                current.append(
-                    Current(key, outcome, found, found.flaky(args.threshold), passed_here)
-                )
+                flaky_here = found.flaky(args.threshold, args.min_runs)
+                current.append(Current(key, outcome, found, flaky_here, passed_here))
         current.sort(key=lambda failure: (not failure.new, failure.key))
-    result = Report(len(history.runs), args.threshold, flaky, current)
+    result = Report(len(history.runs), args.threshold, args.min_runs, flaky, current)
     status, summary = result.verdict()
     render = {"text": as_text, "json": as_json, "markdown": as_markdown}[args.format]
     with verbatim(args.github, sys.stdout):
@@ -648,8 +654,9 @@ def main(argv: list[str] | None = None) -> int:
         parents=[common],
         help="list flaky tests, and tell new failures from known flaky ones",
         description="List the flaky tests in the history: those that passed and failed on one "
-        "commit, and those whose flip rate is above --threshold. Given the current run's JUnit "
-        "reports, also say which of its failures are new. Run it before recording that run.",
+        "commit, and those whose flip rate is above --threshold in at least --min-runs results. "
+        "Given the current run's JUnit reports, also say which of its failures are new. Run it "
+        "before recording that run.",
         epilog=EXIT_STATUS,
     )
     report_parser.add_argument(
@@ -658,6 +665,14 @@ def main(argv: list[str] | None = None) -> int:
         default=0.2,
         metavar="RATE",
         help="a test whose flip rate is above this is flaky (default: 0.2)",
+    )
+    report_parser.add_argument(
+        "--min-runs",
+        type=positive,
+        default=20,
+        metavar="N",
+        help="judge a test by its flip rate only once it has at least N passing or failing "
+        "results in the history (default: 20)",
     )
     formats = report_parser.add_mutually_exclusive_group()
     formats.add_argument(

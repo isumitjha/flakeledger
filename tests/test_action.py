@@ -134,7 +134,7 @@ def junit(path, cases):
     path.write_text(f"<testsuite>{body}</testsuite>")
 
 
-def step(runner, tmp_path, files, attempt, restored=True):
+def step(runner, tmp_path, files, attempt, restored=True, keep="50", min_runs="3"):
     """Run the action's main step for one run, and return its exit code, outputs and summary.
     The cache found the history if there is one, and restored it if `restored`."""
     for name in ("output", "summary.md"):
@@ -148,8 +148,9 @@ def step(runner, tmp_path, files, attempt, restored=True):
         "FLAKELEDGER_RESTORED": found if restored else "",
         "FLAKELEDGER_PYTHON": sys.executable,
         "FLAKELEDGER_FILES": files,
-        "FLAKELEDGER_KEEP": "50",
+        "FLAKELEDGER_KEEP": keep,
         "FLAKELEDGER_THRESHOLD": "0.2",
+        "FLAKELEDGER_MIN_RUNS": min_runs,
         "FLAKELEDGER_COMMIT": f"commit{attempt}",
         "FLAKELEDGER_RUN": f"100-{attempt}",
     }
@@ -181,6 +182,27 @@ def test_each_run_is_reported_on_before_it_is_recorded(runner, tmp_path):
     history = json.loads(Path(runner["FLAKELEDGER_HISTORY"]).read_text())
     assert [run["id"] for run in history["runs"]] == ["100-1", "100-2", "100-3", "100-4"]
     assert history["tests"]["c"] == {"t": "pppf", "u": "pppp"}
+
+
+def test_min_runs_reaches_the_report(runner, tmp_path):
+    for attempt, outcome in enumerate(["pass", "fail", "pass"], start=1):
+        junit(tmp_path / "work" / "junit.xml", {"t": outcome})
+        step(runner, tmp_path, "junit.xml", attempt)
+    junit(tmp_path / "work" / "junit.xml", {"t": "fail"})
+    result, found, _ = step(runner, tmp_path, "junit.xml", 4)  # min-runs 3: the flip rate counts
+    assert result.returncode == 0, result.stderr
+    assert (found["status"], found["known-flaky"], found["new-failures"]) == ("0", "1", "0")
+    result, found, _ = step(runner, tmp_path, "junit.xml", 5, min_runs="20")
+    assert (found["status"], found["known-flaky"], found["new-failures"]) == ("1", "0", "1")
+
+
+@pytest.mark.parametrize(("keep", "min_runs", "status"), [("2", "3", 2), ("3", "3", 0)])
+def test_keep_below_min_runs_is_refused(runner, tmp_path, keep, min_runs, status):
+    junit(tmp_path / "work" / "junit.xml", {"t": "pass"})
+    result, _, _ = step(runner, tmp_path, "junit.xml", 1, keep=keep, min_runs=min_runs)
+    assert result.returncode == status
+    refused = "keep (2) is below min-runs (3), so the history could never hold enough results"
+    assert (refused in result.stdout) == (status == 2)
 
 
 def test_an_invalid_report_is_not_recorded(runner, tmp_path):

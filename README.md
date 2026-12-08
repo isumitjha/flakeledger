@@ -62,6 +62,7 @@ JUnit XML from other test runners works the same way:
 | `name` | workflow name and job ID | Name of the history. Each job and matrix leg of a workflow needs its own |
 | `keep` | `50` | How many of the latest runs the history keeps |
 | `threshold` | `0.2` | A test whose flip rate is above this number from 0 to 1 is flaky |
+| `min-runs` | `20` | A test is judged by its flip rate only once it has at least this many passing or failing results in the history. It cannot be above `keep` |
 | `commit` | `github.sha` | Commit that the tests ran on |
 
 ### Outputs
@@ -98,7 +99,7 @@ To let the job pass when every failure is a known flaky one, give the test step 
 2. `flakeledger report` reads this run's reports. Every `<testcase>` is a test, named by its `classname` and `name` attributes, or by its test suite's name and `name` when it has no `classname`. A test passed, failed (`<failure>`), had an error (`<error>`) or was skipped (`<skipped>`). A test reported more than once in a run keeps its worst result: error, then failure, pass and skip.
 3. It finds the flaky tests in the history, that is the runs before this one:
    - A test that **passed and failed on the same commit** is flaky, whatever else the history says. This happens when a failed job is rerun, or when a scheduled run tests the same commit again.
-   - A test whose **flip rate** is above `threshold` is flaky. A flip is a change from passing to failing or back between two consecutive results of the test. The flip rate is the number of flips divided by the number of pairs of consecutive results. Skips and runs without the test are left out, and an error counts as a failure. For example, pass, pass, fail, pass, skip, fail has 3 flips in 4 pairs (pass, pass, fail, pass, fail): a flip rate of 0.75. A test that broke once and was fixed has 2 flips, which is a flip rate of 0.04 in 50 results.
+   - A test whose **flip rate** is above `threshold` is flaky, once it has at least `min-runs` passing or failing results in the history. A flip is a change from passing to failing or back between two consecutive results of the test. The flip rate is the number of flips divided by the number of pairs of consecutive results. Skips and runs without the test are left out, and an error counts as a failure. For example, pass, pass, fail, pass, skip, fail has 3 flips in 4 pairs (pass, pass, fail, pass, fail): a flip rate of 0.75. A test that broke once and was fixed has 2 flips, which is a flip rate of 0.04 in 50 results.
 4. Each failure in this run is **known flaky** if the test is flaky, or if it passed on this run's commit in an earlier run. Any other failure is **new**, also when the test failed in earlier runs.
 5. It prints the result to the log and adds it to the job summary.
 6. `flakeledger record` then adds this run to the history: one result per test. It keeps the latest `keep` runs and drops tests that are in none of them. The file is written to a temporary file next to it and moved into place, so it is never left half written.
@@ -108,12 +109,12 @@ The current run is reported on before it is recorded, because a run cannot be ev
 
 ```console
 $ flakeledger report --history history.json junit.xml
-flakeledger: 12 runs in the history, 1 flaky test (flip rate above 0.2, or passed and failed on one commit):
-  tests.test_net::test_fetch  flip rate 0.73: 8 flips in 12 runs
+flakeledger: 24 runs in the history, 1 flaky test (flip rate above 0.2 in 20 or more results, or passed and failed on one commit):
+  tests.test_net::test_fetch  flip rate 0.65: 15 flips in 24 runs
 
 This run: 2 failures, 1 new:
-  new          tests.test_calc::test_divide  12 passed, 0 failed in the history
-  known flaky  tests.test_net::test_fetch    flip rate 0.73: 8 flips in 12 runs
+  new          tests.test_calc::test_divide  24 passed, 0 failed in the history
+  known flaky  tests.test_net::test_fetch    flip rate 0.65: 15 flips in 24 runs
 
 1 new failure: not known to be flaky.
 ```
@@ -160,7 +161,7 @@ Every run saves the history as a new cache entry, with a key made of a hash of `
 
 ## Limits
 
-- The flip rate needs history. Until the history holds enough results, one real break can give a flip rate above the threshold: a test that passed twice and then failed has a flip rate of 0.5, so if it fails again in the next run, that failure counts as known flaky.
+- The flip rate needs history. A test with fewer than `min-runs` passing or failing results is flaky only if it passed and failed on the same commit, so a new history, or a new test, needs at least 20 runs before its flip rate counts. A lower `min-runs` judges sooner, but with few results one real break looks flaky: a test that passed twice and then failed has a flip rate of 0.5, and with `min-runs: 3` its next failure would count as known flaky.
 - A test that failed and then passed on a retry in the same run, such as with Gradle's test-retry plugin, is reported twice and keeps its worst result, a failure. Surefire's `<flakyFailure>`, a failure followed by a passing rerun, counts as a pass.
 - Two different tests with the same classname and name are one test to flakeledger. jest-junit's default classname is the describe blocks and test title, not the file; if two test files use the same ones, add `{filepath}` to its `classNameTemplate`.
 - flakeledger only sees failures that the reports show as a `<testcase>`. A test command that fails for another reason, such as a crash, a test file that cannot load, or a coverage threshold, needs the last step shown in [Passing on known flaky failures](#passing-on-known-flaky-failures), and even that cannot notice it when the reports also have known flaky failures.
@@ -195,7 +196,6 @@ The tests run offline. They read JUnit reports as pytest, Jest, Surefire, go-jun
 
 ## Roadmap
 
-- Wait for a minimum number of results before judging a test by its flip rate
 - Count a test that failed and then passed on a retry in the same run as flaky
 - An optional pull request comment with the report
 
